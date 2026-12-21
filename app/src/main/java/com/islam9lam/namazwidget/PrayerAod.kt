@@ -26,6 +26,7 @@ import androidx.work.Worker
 import androidx.work.WorkerParameters
 import java.time.Duration
 import java.time.ZoneId
+import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 
@@ -106,8 +107,9 @@ object PrayerAod {
    val nextTime=state.next.time.format(timeFormat)
    val endMillis=state.next.time.atZone(ZoneId.of(city.timeZone)).toInstant().toEpochMilli()
    val remaining=Duration.between(PrayerTimeline.cityNow(context),state.next.time).toMinutes().coerceAtLeast(0)
-   builder.setContentTitle("${state.next.name} · $nextTime")
-    .setContentText("${city.name} · ${state.current.name} · осталось ${durationText(remaining)}")
+   val calculated = Store.scheduleSource(context, city, YearMonth.from(state.next.scheduleDate)) == ScheduleRules.FALLBACK
+   builder.setContentTitle("${state.next.name} · $nextTime" + if (calculated) " · расчёт" else "")
+    .setContentText(listOfNotNull(city.name, state.current?.name, "осталось ${durationText(remaining)}").joinToString(" · "))
     .setSubText("Следующий намаз")
     .setWhen(endMillis)
     .setShowWhen(true)

@@ -29,10 +29,12 @@ class PrayerWidgetLarge:AppWidgetProvider(){
 private object PrayerWidgetRenderer{
  fun render(context:Context,manager:AppWidgetManager,id:Int,layout:Int){
   val city=Store.selectedCity(context);val now=PrayerTimeline.cityNow(context);val date=now.toLocalDate()
-  val day=Store.load(context,"${city.name}-${YearMonth.from(date)}").find{it.day==date.dayOfMonth}
+  val day=Store.loadSchedule(context,city,YearMonth.from(date)).find{it.day==date.dayOfMonth}
   val state=PrayerTimeline.widgetState(context,now)
   val views=RemoteViews(context.packageName,layout)
-  views.setTextViewText(R.id.city,city.name.uppercase())
+  views.setTextViewText(R.id.city,city.name.uppercase() +
+   if (Store.scheduleSource(context,city,YearMonth.from(date)) == ScheduleRules.FALLBACK ||
+    state?.next?.scheduleDate?.let { Store.scheduleSource(context,city,YearMonth.from(it)) == ScheduleRules.FALLBACK } == true) " · РАСЧЁТ" else "")
   if(day==null || state==null){
    views.setTextViewText(R.id.currentLabel,"Откройте приложение")
    views.setTextViewText(R.id.nextName,"НЕТ ДАННЫХ");views.setTextViewText(R.id.nextTime,"")

@@ -1,8 +1,13 @@
 package com.islam9lam.namazwidget
 
-import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.json.JSONObject
 import java.net.URLEncoder
+import java.time.LocalTime
 import java.time.YearMonth
+import java.time.ZoneId
+import java.time.format.TextStyle
+import java.util.Locale
 
 object Sources {
 
@@ -100,566 +105,231 @@ object Sources {
             city.name == "Уфа" ->
                 "ДУМ Республики Башкортостан"
 
-            else ->
-                "Расчёт по координатам · MWL"
+            else -> ScheduleRules.CALCULATED
         }
     }
 
-    private fun times(
-        text: String
-    ): List<String> =
-        Regex("""\b([0-2]?\d:[0-5]\d)\b""")
-            .findAll(text)
-            .map {
-                it.value.padStart(5, '0')
-            }
-            .toList()
-
-    fun fetch(
-        cityName: String,
-        ym: YearMonth
-    ): FetchResult =
-        fetch(
-            Cities.find(cityName),
-            ym
-        )
+    fun fetch(cityName: String, ym: YearMonth): FetchResult =
+        fetch(Cities.find(cityName), ym)
 
     fun fetch(
         city: City,
-        ym: YearMonth
+        ym: YearMonth,
+        http: ScheduleHttp = ScheduleHttp(null)
     ): FetchResult {
-
-        // ---------------------------------
-        // 1. ГРОЗНЫЙ — ТОЛЬКО GOVZALLA
-        // ---------------------------------
-
-        if (city.name == "Грозный") {
-
-            return FetchResult(
-                fetchGovzalla(
-                    city,
-                    ym
-                ),
-                "Govzalla"
-            )
+        val source = sourceName(city)
+        val days = when (source) {
+            "Govzalla" -> fetchGovzalla(city, ym, http)
+            "Umma.ru" -> fetchUmma(city, requireNotNull(city.ummaSlug), ym, http)
+            "ЦДУМ России" -> fetchCdum(city, cdumUrls.getValue(city.name), ym, http)
+            "ДУМ Республики Башкортостан" -> fetchDumRb(city, ym, http)
+            else -> CoordinatePrayerCalculator.calculate(city, ym)
         }
-
-        // ---------------------------------
-        // 2. UMMA — ТОЛЬКО WHITELIST
-        // ---------------------------------
-
-        val slug =
-            city.ummaSlug
-
-        if (slug != null) {
-
-            val result =
-                fetchUmma(
-                    city,
-                    slug,
-                    ym
-                )
-
-            if (result.isEmpty()) {
-                throw IllegalStateException(
-                    "Umma.ru не вернул расписание: ${city.name}"
-                )
-            }
-
-            return FetchResult(
-                result,
-                "Umma.ru"
-            )
+        check(ScheduleRules.complete(days, ym)) {
+            "$source: неполное или неверное расписание на $ym"
         }
-
-        // ---------------------------------
-        // 3. ЦДУМ
-        // ---------------------------------
-
-        val cdumUrl =
-            cdumUrls[city.name]
-
-        if (cdumUrl != null) {
-
-            return FetchResult(
-                fetchCdum(
-                    city,
-                    cdumUrl,
-                    ym
-                ),
-                "ЦДУМ России"
-            )
-        }
-
-        // ---------------------------------
-        // 4. УФА — ДУМ РЕСПУБЛИКИ БАШКОРТОСТАН
-        // ---------------------------------
-
-        if (city.name == "Уфа") {
-
-            return FetchResult(
-                fetchDumRb(
-                    city,
-                    ym
-                ),
-                "ДУМ Республики Башкортостан"
-            )
-        }
-
-        // ---------------------------------
-        // 5. РАСЧЁТ ПО КООРДИНАТАМ
-        // ---------------------------------
-        //
-        // Используется ТОЛЬКО если выше для города
-        // не найден официальный/выбранный источник.
-        //
-        // Метод:
-        // Muslim World League (18° / 17°)
-        // High latitude: Twilight Angle
-        //
-        // В координатном режиме:
-        // asr       = Аср по Шафи'и
-        // asrHanafi = Аср по Ханафи
-
-        return FetchResult(
-            CoordinatePrayerCalculator.calculate(
-                city,
-                ym
-            ),
-            "Расчёт по координатам · MWL"
-        )
+        return FetchResult(days, source)
     }
 
     /*
      * UMMA
      */
+    private class ScheduleNotPublished : IllegalStateException("Umma.ru ещё не опубликовал полный месяц")
+
+    private data class UmmaCity(val id: Int, val nameInHeading: String)
+
+    private val ummaCities = mapOf(
+        "moscow" to UmmaCity(1, "Москве"),
+        "kazan" to UmmaCity(2, "Казани"),
+        "astana" to UmmaCity(7, "Астане"),
+        "almaty" to UmmaCity(8, "Алматы"),
+        "aktau" to UmmaCity(9, "Актау"),
+        "atyrau" to UmmaCity(10, "Атырау"),
+        "karaganda" to UmmaCity(11, "Караганде"),
+        "shymkent" to UmmaCity(12, "Шымкенте"),
+        "kostanay" to UmmaCity(13, "Костанае"),
+        "uralsk" to UmmaCity(14, "Уральске")
+    )
+
     private fun fetchUmma(
         city: City,
         slug: String,
-        ym: YearMonth
+        ym: YearMonth,
+        http: ScheduleHttp
     ): List<PrayerDay> {
+        val cityId = ummaCities.getValue(slug).id
 
-        val url =
-            "https://umma.ru/raspisanie-namaza/$slug"
-
-        val doc =
-            Jsoup.connect(url)
-                .userAgent(
-                    "Mozilla/5.0 (Linux; Android 14) " +
-                    "AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
-                )
-                .timeout(15000)
-                .get()
-
-        /*
-         * Защита от ситуации:
-         * запросили другой город, а получили Москву.
-         */
-        val pageText =
-            doc.text()
-                .lowercase()
-
-        val cityName =
-            city.name
-                .lowercase()
-
-        if (!pageText.contains(cityName)) {
-
-            throw IllegalStateException(
-                "Umma.ru вернул страницу другого города вместо ${city.name}"
-            )
-        }
-
-        val out =
-            mutableListOf<PrayerDay>()
-
-        doc.select("tr").forEach { tr ->
-
-            val cells =
-                tr.select("td")
-                    .map {
-                        it.text().trim()
-                    }
-
-            val day =
-                cells.firstOrNull()
-                    ?.let {
-                        Regex("""\d{1,2}""")
-                            .find(it)
-                            ?.value
-                            ?.toIntOrNull()
-                    }
-
-            if (
-                day != null &&
-                day in 1..ym.lengthOfMonth()
-            ) {
-
-                val ts =
-                    times(
-                        cells.drop(1)
-                            .joinToString(" ")
-                    )
-
-                if (ts.size >= 6) {
-
-                    out +=
-                        PrayerDay(
-                            day,
-                            ts[0],
-                            ts[1],
-                            ts[2],
-                            ts[3],
-                            ts[4],
-                            ts[5]
-                        )
-                }
+        // Umma использует эти три адреса для одного и того же JSON.
+        // Если API недоступно, читаем опубликованную таблицу на основном сайте.
+        val hosts = listOf("umma.ru", "moscow.umma.ru", "relay.umma.ru")
+        for (host in hosts) {
+            try {
+                return fetchUmmaApi(host, cityId, ym, http)
+            } catch (e: Exception) {
+                if (e is ScheduleNotPublished && ym > YearMonth.now(ZoneId.of(city.timeZone))) throw e
+                // На следующем зеркале проверяем город и даты заново.
             }
         }
 
-        return out
-            .distinctBy {
-                it.day
-            }
-            .sortedBy {
-                it.day
-            }
+        val url = "https://umma.ru/raspisanie-namaza/$slug"
+        val doc = http.getDocument(url, 15000)
+        return parseUmma(doc, city, ym)
     }
 
-    /*
-     * ЦДУМ
-     *
-     * На странице находится весь год.
-     * Поэтому недостаточно просто собрать строки 1..31:
-     * иначе получили бы январь.
-     *
-     * Ищем конкретный заголовок месяца,
-     * затем читаем таблицу сразу после него.
-     */
-    private fun fetchCdum(
+    private fun fetchUmmaApi(host: String, cityId: Int, ym: YearMonth, http: ScheduleHttp): List<PrayerDay> {
+        val body = http.get("https://$host/api/v2/content/time-schedule?id=$cityId", 10000)
+        val json = JSONObject(body)
+        check(json.getBoolean("success")) { "Umma.ru не вернул расписание" }
+        val schedule = json.getJSONObject("data")
+
+        return (1..ym.lengthOfMonth()).map { day ->
+            val date = ym.atDay(day).toString()
+            val entry = schedule.optJSONObject(date) ?: throw ScheduleNotPublished()
+            check(entry.getInt("city_id") == cityId && entry.getString("date_format") == date) {
+                "Umma.ru вернул неверный город или дату"
+            }
+
+            fun time(key: String): String =
+                LocalTime.parse(entry.getString(key).padStart(5, '0')).toString()
+
+            PrayerDay(
+                day,
+                time("fajr_at_time"),
+                time("shuruck_at_time"),
+                time("zuhr_at_time"),
+                time("asr_at_time"),
+                time("maghreb_at_time"),
+                time("isha_at_time")
+            )
+        }
+    }
+
+    internal fun parseUmma(
+        doc: Document,
         city: City,
-        url: String,
         ym: YearMonth
     ): List<PrayerDay> {
+        val cityForm = ummaCities[city.ummaSlug]?.nameInHeading ?: city.name
+        val month = ym.month.getDisplayName(TextStyle.FULL_STANDALONE, Locale("ru"))
+        val period = "$month ${ym.year}"
+        val headings = doc.select("h1").map { it.text().trim() }
 
-        val doc =
-            Jsoup.connect(url)
-                .userAgent(
-                    "Mozilla/5.0 (Linux; Android 14) " +
-                    "AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
-                )
-                .timeout(20000)
-                .get()
-
-        // Проверяем, что получили нужный город.
-        val title =
-            doc.selectFirst("h1")
-                ?.text()
-                ?.trim()
-                .orEmpty()
-
-        if (
-            title.isNotEmpty() &&
-            !title.contains(
-                city.name,
-                ignoreCase = true
-            )
-        ) {
-
+        // Umma использует склонённое название города в заголовке
+        // и публикует расписание только на текущий месяц.
+        val expected = listOf(
+            "Время намаза в $cityForm на $period",
+            "Время намаза в ${city.name} на $period",
+            "Время намаза на $period для ${city.name}"
+        )
+        if (headings.none { heading -> expected.any { it.equals(heading, ignoreCase = true) } }) {
             throw IllegalStateException(
-                "ЦДУМ вернул страницу '$title' вместо '${city.name}'"
+                "Umma.ru не подтвердил город ${city.name} и месяц $period"
             )
         }
 
-        val monthNames =
-            listOf(
-                "Январь",
-                "Февраль",
-                "Март",
-                "Апрель",
-                "Май",
-                "Июнь",
-                "Июль",
-                "Август",
-                "Сентябрь",
-                "Октябрь",
-                "Ноябрь",
-                "Декабрь"
-            )
-
-        val wantedMonth =
-            monthNames[
-                ym.monthValue - 1
-            ]
-
-        /*
-         * На старых страницах ЦДУМ HTML не очень современный.
-         * Поэтому надёжнее найти таблицу,
-         * перед которой в документе расположен нужный месяц.
-         */
-        val tables =
-            doc.select("table")
-
-        var targetTable:
-            org.jsoup.nodes.Element? = null
-
-        for (table in tables) {
-
-            val tableText =
-                table.text()
-
-            /*
-             * Некоторые страницы содержат название месяца
-             * внутри той же таблицы.
-             */
-            if (
-                tableText.contains(
-                    wantedMonth,
-                    ignoreCase = true
-                ) &&
-                tableText.contains(
-                    "Фаджр",
-                    ignoreCase = true
-                ) &&
-                tableText.contains(
-                    "Восход",
-                    ignoreCase = true
-                )
-            ) {
-
-                targetTable =
-                    table
-
-                break
+        val table = doc.select("table").firstOrNull {
+            val header = it.select("tr").firstOrNull()?.text().orEmpty()
+            listOf("Фаджр", "Зухр", "Аср", "Магриб", "Иша").all { name ->
+                header.contains(name, ignoreCase = true)
             }
+        } ?: throw IllegalStateException("Umma.ru не вернул таблицу намазов")
 
-            /*
-             * На других страницах месяц расположен
-             * непосредственно перед таблицей.
-             */
-            var previous =
-                table.previousElementSibling()
+        val days = table.select("tr").mapNotNull { tr ->
+            val cells = tr.select("td").map { it.text().trim() }
+            val day = cells.firstOrNull()?.let {
+                Regex("""^\d{1,2}\b""").find(it)?.value?.toIntOrNull()
+            } ?: return@mapNotNull null
+            if (day !in 1..ym.lengthOfMonth() || cells.size < 7) return@mapNotNull null
 
-            var checks = 0
-
-            while (
-                previous != null &&
-                checks < 4
-            ) {
-
-                if (
-                    previous.text()
-                        .contains(
-                            wantedMonth,
-                            ignoreCase = true
-                        )
-                ) {
-
-                    targetTable =
-                        table
-
-                    break
-                }
-
-                previous =
-                    previous.previousElementSibling()
-
-                checks++
+            val ts = cells.subList(1, 7).map { it.padStart(5, '0') }
+            if (ts.any { runCatching { LocalTime.parse(it) }.isFailure }) {
+                return@mapNotNull null
             }
+            PrayerDay(day, ts[0], ts[1], ts[2], ts[3], ts[4], ts[5])
+        }.sortedBy { it.day }
 
-            if (targetTable != null)
-                break
+        if (days.map { it.day } != (1..ym.lengthOfMonth()).toList()) {
+            throw IllegalStateException("Umma.ru вернул неполное расписание на $period")
+        }
+        return days
+    }
+
+    /* ЦДУМ публикует отдельную таблицу на каждый месяц года. */
+    private fun fetchCdum(city: City, url: String, ym: YearMonth, http: ScheduleHttp): List<PrayerDay> =
+        parseCdum(http.getDocument(url, 20000), city, ym)
+
+    internal fun parseCdum(
+        doc: Document,
+        city: City,
+        ym: YearMonth
+    ): List<PrayerDay> {
+        val title = doc.selectFirst("h1")?.text().orEmpty()
+        require(title.equals(city.name, ignoreCase = true)) {
+            "ЦДУМ вернул страницу '$title' вместо '${city.name}'"
         }
 
-        if (targetTable == null) {
+        // В меню рядом с названием города указан год опубликованного расписания.
+        val yearLabel = Regex(
+            """^${Regex.escape(city.name)}\s*[-–—]?\s*(\d{4})$""",
+            RegexOption.IGNORE_CASE
+        )
+        val publishedYears = doc.select("a[href]").mapNotNull { link ->
+            yearLabel.matchEntire(link.text().trim())?.groupValues?.get(1)?.toIntOrNull()
+        }.toSet()
+        require(publishedYears == setOf(ym.year)) {
+            "ЦДУМ: расписание для ${city.name} на ${ym.year} год ещё не опубликовано"
+        }
 
-            /*
-             * Запасной вариант для старой вёрстки:
-             * ищем строки по всему документу,
-             * но ограничиваемся областью между
-             * заголовками текущего и следующего месяца.
-             */
-            val bodyText =
-                doc.body()
-                    .text()
-
-            if (
-                !bodyText.contains(
-                    wantedMonth,
-                    ignoreCase = true
-                )
-            ) {
-
-                throw IllegalStateException(
-                    "На странице ЦДУМ не найден месяц $wantedMonth"
-                )
+        val wantedMonth = ym.month.getDisplayName(TextStyle.FULL_STANDALONE, Locale("ru"))
+        val monthHeadings = setOf(wantedMonth, "$wantedMonth ${ym.year}")
+        val schedules = doc.select("table")
+            .filter { table ->
+                // Внешняя таблица вёрстки содержит все 12 месяцев и не является расписанием.
+                table.getElementsByTag("table").none { it !== table }
             }
+            .filter { table ->
+                val heading = generateSequence(table.previousElementSibling()) {
+                    it.previousElementSibling()
+                }.take(4).map { it.text().trim() }.firstOrNull { it.isNotEmpty() }
+                heading != null && monthHeadings.any { it.equals(heading, ignoreCase = true) }
+            }
+            .mapNotNull { table -> parseCdumRows(table, ym) }
+            .distinct()
 
-            return parseCdumByMonthBlocks(
-                doc,
-                ym,
-                wantedMonth,
-                monthNames
-            )
-        }
-
-        val result =
-            parseCdumRows(
-                targetTable!!,
-                ym
-            )
-
-        if (result.size < 28) {
-
-            throw IllegalStateException(
-                "ЦДУМ: для ${city.name}, $wantedMonth получено только " +
-                "${result.size} дней"
-            )
-        }
-
-        return result
+        // На некоторых страницах один и тот же год повторяется дважды (например, Оренбург).
+        // Совпадающие копии допустимы, противоречащие друг другу расписания — нет.
+        return schedules.singleOrNull() ?: throw IllegalStateException(
+            "ЦДУМ: не удалось подтвердить расписание ${city.name} на $wantedMonth ${ym.year}"
+        )
     }
 
     private fun parseCdumRows(
-        root: org.jsoup.nodes.Element,
+        table: org.jsoup.nodes.Element,
         ym: YearMonth
-    ): List<PrayerDay> {
+    ): List<PrayerDay>? {
+        val rows = table.select("tr")
+        val header = rows.firstOrNull()?.text().orEmpty()
+        val columns = listOf("Фаджр", "Восход", "Зухр", "Аср", "Магриб", "Иша")
+        if (!columns.all { header.contains(it, ignoreCase = true) }) return null
 
-        val out =
-            mutableListOf<PrayerDay>()
+        val weekdays = listOf("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+        val dayPattern = Regex("""^(\d{1,2})\s+([А-Яа-яЁё]+)\.?$""")
+        val out = mutableListOf<PrayerDay>()
+        for (row in rows.drop(1)) {
+            val cells = row.select("td").map { it.text().trim() }
+            val date = cells.firstOrNull()?.let(dayPattern::matchEntire) ?: continue
+            val day = date.groupValues[1].toInt()
+            if (day !in 1..ym.lengthOfMonth()) return null
+            val expectedWeekday = weekdays[ym.atDay(day).dayOfWeek.value - 1]
+            if (!date.groupValues[2].equals(expectedWeekday, ignoreCase = true)) return null
 
-        root.select("tr")
-            .forEach { tr ->
-
-                val cells =
-                    tr.select("td")
-                        .map {
-                            it.text()
-                                .trim()
-                        }
-
-                if (cells.isEmpty())
-                    return@forEach
-
-                val day =
-                    Regex("""^\s*(\d{1,2})\b""")
-                        .find(
-                            cells.first()
-                        )
-                        ?.groupValues
-                        ?.get(1)
-                        ?.toIntOrNull()
-
-                if (
-                    day == null ||
-                    day !in 1..ym.lengthOfMonth()
-                ) {
-                    return@forEach
-                }
-
-                val ts =
-                    times(
-                        cells.drop(1)
-                            .joinToString(" ")
-                    )
-
-                if (ts.size >= 6) {
-
-                    out +=
-                        PrayerDay(
-                            day,
-                            ts[0],
-                            ts[1],
-                            ts[2],
-                            ts[3],
-                            ts[4],
-                            ts[5]
-                        )
-                }
-            }
-
-        return out
-            .distinctBy {
-                it.day
-            }
-            .sortedBy {
-                it.day
-            }
-    }
-
-    private fun parseCdumByMonthBlocks(
-        doc: org.jsoup.nodes.Document,
-        ym: YearMonth,
-        wantedMonth: String,
-        monthNames: List<String>
-    ): List<PrayerDay> {
-
-        /*
-         * Ищем элемент, содержащий ровно название месяца,
-         * затем ближайшую следующую таблицу.
-         */
-        val candidates =
-            doc.getAllElements()
-                .filter {
-                    it.ownText()
-                        .trim()
-                        .equals(
-                            wantedMonth,
-                            ignoreCase = true
-                        )
-                }
-
-        for (candidate in candidates) {
-
-            var node:
-                org.jsoup.nodes.Element? =
-                candidate
-
-            var steps = 0
-
-            while (
-                node != null &&
-                steps < 12
-            ) {
-
-                val table =
-                    if (
-                        node.tagName()
-                            .equals(
-                                "table",
-                                ignoreCase = true
-                            )
-                    ) {
-                        node
-                    } else {
-                        node.selectFirst("table")
-                    }
-
-                if (table != null) {
-
-                    val parsed =
-                        parseCdumRows(
-                            table,
-                            ym
-                        )
-
-                    if (
-                        parsed.size >= 28
-                    ) {
-                        return parsed
-                    }
-                }
-
-                node =
-                    node.nextElementSibling()
-
-                steps++
-            }
+            val ts = Regex("""\b([0-2]?\d:[0-5]\d)\b""")
+                .findAll(cells.drop(1).joinToString(" ")).map { it.value.padStart(5, '0') }.toList()
+            if (ts.size != 6 || ts.any { runCatching { LocalTime.parse(it) }.isFailure }) return null
+            out += PrayerDay(day, ts[0], ts[1], ts[2], ts[3], ts[4], ts[5])
         }
-
-        throw IllegalStateException(
-            "Не удалось разобрать таблицу ЦДУМ: $wantedMonth"
-        )
+        val sorted = out.sortedBy { it.day }
+        return sorted.takeIf { it.map { day -> day.day } == (1..ym.lengthOfMonth()).toList() }
     }
 
     /*
@@ -674,431 +344,16 @@ object Sources {
      *
      * Сейчас используем только для Уфы.
      */
-    private fun fetchDumRb(
-        city: City,
-        ym: YearMonth
-    ): List<PrayerDay> {
-
-        val url =
-            "https://api.dumrb.com/Prayer/GetByCity" +
-            "?cityName=" +
-            URLEncoder.encode(
-                city.name,
-                "UTF-8"
-            ) +
-            "&year=" +
-            ym.year +
-            "&month=" +
-            ym.monthValue
-
-        val body =
-            Jsoup.connect(url)
-                .ignoreContentType(true)
-                .userAgent(
-                    "Mozilla/5.0 (Linux; Android 14) " +
-                    "AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
-                )
-                .timeout(20000)
-                .execute()
-                .body()
-
-        val root =
-            org.json.JSONObject(body)
-
-        val array =
-            root.optJSONArray(
-                "prayerTimes"
-            )
-                ?: throw IllegalStateException(
-                    "ДУМ РБ не вернул prayerTimes для ${city.name}"
-                )
-
-        fun normalizeTime(
-            value: String?
-        ): String {
-
-            if (value.isNullOrBlank())
-                return ""
-
-            val text =
-                value.trim()
-
-            /*
-             * API может вернуть HH:mm,
-             * HH:mm:ss либо время с точкой.
-             */
-            val colon =
-                Regex(
-                    """\b([0-2]?\d):([0-5]\d)(?::[0-5]\d)?\b"""
-                )
-                    .find(text)
-
-            if (colon != null) {
-
-                val h =
-                    colon.groupValues[1]
-                        .toInt()
-
-                val m =
-                    colon.groupValues[2]
-                        .toInt()
-
-                return String.format(
-                    java.util.Locale.US,
-                    "%02d:%02d",
-                    h,
-                    m
-                )
-            }
-
-            val dot =
-                Regex(
-                    """\b([0-2]?\d)\.([0-5]\d)\b"""
-                )
-                    .find(text)
-
-            if (dot != null) {
-
-                val h =
-                    dot.groupValues[1]
-                        .toInt()
-
-                val m =
-                    dot.groupValues[2]
-                        .toInt()
-
-                return String.format(
-                    java.util.Locale.US,
-                    "%02d:%02d",
-                    h,
-                    m
-                )
-            }
-
-            return ""
-        }
-
-        fun getTime(
-            obj: org.json.JSONObject,
-            vararg names: String
-        ): String {
-
-            for (name in names) {
-
-                if (
-                    obj.has(name) &&
-                    !obj.isNull(name)
-                ) {
-
-                    val value =
-                        normalizeTime(
-                            obj.optString(name)
-                        )
-
-                    if (value.isNotEmpty())
-                        return value
-                }
-            }
-
-            return ""
-        }
-
-        fun findDay(
-            obj: org.json.JSONObject,
-            index: Int
-        ): Int {
-
-            /*
-             * Сначала пробуем явные числовые поля.
-             */
-            val numericNames =
-                listOf(
-                    "day",
-                    "dayOfMonth"
-                )
-
-            for (name in numericNames) {
-
-                if (obj.has(name)) {
-
-                    val d =
-                        obj.optInt(
-                            name,
-                            -1
-                        )
-
-                    if (
-                        d in 1..ym.lengthOfMonth()
-                    ) {
-                        return d
-                    }
-                }
-            }
-
-            /*
-             * Если API хранит полную дату —
-             * достаём YYYY-MM-DD.
-             */
-            val dateNames =
-                listOf(
-                    "date",
-                    "prayerDate",
-                    "dayDate"
-                )
-
-            for (name in dateNames) {
-
-                val value =
-                    obj.optString(
-                        name,
-                        ""
-                    )
-
-                val match =
-                    Regex(
-                        """(\d{4})-(\d{2})-(\d{2})"""
-                    )
-                        .find(value)
-
-                if (match != null) {
-
-                    val year =
-                        match.groupValues[1]
-                            .toInt()
-
-                    val month =
-                        match.groupValues[2]
-                            .toInt()
-
-                    val day =
-                        match.groupValues[3]
-                            .toInt()
-
-                    if (
-                        year == ym.year &&
-                        month == ym.monthValue &&
-                        day in 1..ym.lengthOfMonth()
-                    ) {
-                        return day
-                    }
-                }
-            }
-
-            /*
-             * API отдаёт месяц последовательно.
-             * Это последний резерв на случай,
-             * если отдельного поля day нет.
-             */
-            return index + 1
-        }
-
-        val out =
-            mutableListOf<PrayerDay>()
-
-        for (
-            i in 0 until array.length()
-        ) {
-
-            val obj =
-                array.optJSONObject(i)
-                    ?: continue
-
-            val day =
-                findDay(
-                    obj,
-                    i
-                )
-
-            if (
-                day !in 1..ym.lengthOfMonth()
-            ) {
-                continue
-            }
-
-            val fajr =
-                getTime(
-                    obj,
-                    "fajr",
-                    "fadjr",
-                    "fajer"
-                )
-
-            val sunrise =
-                getTime(
-                    obj,
-                    "sunrise",
-                    "shuruq",
-                    "shuruk",
-                    "sunRise"
-                )
-
-            val dhuhr =
-                getTime(
-                    obj,
-                    "dhuhr",
-                    "duhr",
-                    "zuhr",
-                    "zuhur",
-                    "zuhra"
-                )
-
-            val asr =
-                getTime(
-                    obj,
-                    "asr"
-                )
-
-            val maghrib =
-                getTime(
-                    obj,
-                    "maghrib",
-                    "magrib",
-                    "magreb",
-                    "magribTime"
-                )
-
-            val isha =
-                getTime(
-                    obj,
-                    "isha",
-                    "ishaA"
-                )
-
-            if (
-                fajr.isEmpty() ||
-                sunrise.isEmpty() ||
-                dhuhr.isEmpty() ||
-                asr.isEmpty() ||
-                maghrib.isEmpty() ||
-                isha.isEmpty()
-            ) {
-
-                throw IllegalStateException(
-                    "ДУМ РБ вернул неполное расписание: " +
-                    "${city.name}, день $day"
-                )
-            }
-
-            out +=
-                PrayerDay(
-                    day,
-                    fajr,
-                    sunrise,
-                    dhuhr,
-                    asr,
-                    maghrib,
-                    isha
-                )
-        }
-
-        val result =
-            out
-                .distinctBy {
-                    it.day
-                }
-                .sortedBy {
-                    it.day
-                }
-
-        if (result.isEmpty()) {
-
-            throw IllegalStateException(
-                "ДУМ РБ не вернул расписание: " +
-                "${city.name}, ${ym.monthValue}.${ym.year}"
-            )
-        }
-
-        return result
+    private fun fetchDumRb(city: City, ym: YearMonth, http: ScheduleHttp): List<PrayerDay> {
+        val url = "https://api.dumrb.com/Prayer/GetByCity" +
+            "?cityName=" + URLEncoder.encode(city.name, "UTF-8") +
+            "&year=" + ym.year + "&month=" + ym.monthValue
+        return parseDumRb(JSONObject(http.get(url, 20000)), city, ym)
     }
 
-
-    /*
-     * GOVZALLA — только Грозный.
-     */
-    private fun fetchGovzalla(
-        city: City,
-        ym: YearMonth
-    ): List<PrayerDay> {
-
-        val url =
-            "https://govzalla.com/ламазан-хенаш-время-молитв?city=" +
-            URLEncoder.encode(
-                city.name,
-                "UTF-8"
-            ) +
-            "&month=" +
-            ym.monthValue
-
-        val doc =
-            Jsoup.connect(url)
-                .userAgent(
-                    "Mozilla/5.0 (Linux; Android 14) " +
-                    "AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
-                )
-                .timeout(15000)
-                .get()
-
-        val out =
-            mutableListOf<PrayerDay>()
-
-        doc.select("tr")
-            .forEach { tr ->
-
-                val cells =
-                    tr.select("td")
-                        .map {
-                            it.text().trim()
-                        }
-
-                val day =
-                    cells.firstOrNull()
-                        ?.let {
-                            Regex("""\d{1,2}""")
-                                .find(it)
-                                ?.value
-                                ?.toIntOrNull()
-                        }
-
-                if (
-                    day != null &&
-                    day in 1..ym.lengthOfMonth()
-                ) {
-
-                    val ts =
-                        times(
-                            cells.drop(1)
-                                .joinToString(" ")
-                        )
-
-                    if (ts.size >= 6) {
-
-                        out +=
-                            PrayerDay(
-                                day,
-                                ts[0],
-                                ts[1],
-                                ts[2],
-                                ts[3],
-                                ts[4],
-                                ts[5]
-                            )
-                    }
-                }
-            }
-
-        if (out.isEmpty()) {
-
-            throw IllegalStateException(
-                "Не удалось получить расписание Govzalla: ${city.name}"
-            )
-        }
-
-        return out
-            .distinctBy {
-                it.day
-            }
-            .sortedBy {
-                it.day
-            }
+    private fun fetchGovzalla(city: City, ym: YearMonth, http: ScheduleHttp): List<PrayerDay> {
+        val url = "https://govzalla.com/ламазан-хенаш-время-молитв?city=" +
+            URLEncoder.encode(city.name, "UTF-8") + "&month=" + ym.monthValue
+        return parseGovzalla(http.getDocument(url, 15000), city, ym)
     }
 }

@@ -1,6 +1,7 @@
 package com.islam9lam.namazwidget
 import android.content.Context
 import org.json.JSONArray
+import java.time.YearMonth
 
 object Store {
  private const val PREF="namaz"
@@ -139,7 +140,26 @@ object Store {
  fun remove(c:Context,key:String)=
   c.getSharedPreferences(PREF,0).edit().remove(key).apply()
 
- fun save(c:Context,key:String,days:List<PrayerDay>){
+ fun scheduleSource(c: Context, city: City, month: YearMonth): String =
+  c.getSharedPreferences(PREF, 0).getString(
+   "schedule_source:${ScheduleRules.key(city, month)}", null
+  ) ?: Sources.sourceName(city)
+
+ fun loadSchedule(c: Context, city: City, month: YearMonth): List<PrayerDay> {
+  val key = ScheduleRules.key(city, month)
+  // Старый парсер ЦДУМ мог принять январь за другой месяц.
+  if (Sources.sourceName(city) == "ЦДУМ России" &&
+   !c.getSharedPreferences(PREF, 0).contains("schedule_source:$key")) return emptyList()
+  val days = load(c, key)
+  return if (ScheduleRules.complete(days, month)) days else emptyList()
+ }
+
+ fun saveSchedule(c: Context, city: City, month: YearMonth, days: List<PrayerDay>, source: String) {
+  check(ScheduleRules.complete(days, month)) { "Неполное расписание на $month" }
+  save(c, ScheduleRules.key(city, month), days, source)
+ }
+
+ private fun save(c:Context,key:String,days:List<PrayerDay>,source:String){
   val a=JSONArray()
   days.forEach{d->
    a.put(JSONArray(listOf(
@@ -153,7 +173,8 @@ object Store {
     d.asrHanafi ?: ""
    )))
   }
-  c.getSharedPreferences(PREF,0).edit().putString(key,a.toString()).apply()
+  c.getSharedPreferences(PREF,0).edit().putString(key,a.toString())
+   .putString("schedule_source:$key", source).apply()
  }
 
  fun load(c:Context,key:String):List<PrayerDay> = try {

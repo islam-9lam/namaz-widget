@@ -26,6 +26,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var root: LinearLayout
     private var enableAodAfterPermission = false
     private var showingMainScreen = true
+    private var scheduleSyncInProgress = false
 
     private val notificationPermissionLauncher =
         registerForActivityResult(
@@ -63,20 +64,14 @@ class MainActivity : AppCompatActivity() {
 
         showMainScreen()
 
-        if (!Store.sourcesRestored(this)) {
-            val request = OneTimeWorkRequestBuilder<SyncWorker>().build()
-            WorkManager.getInstance(this).enqueueUniqueWork(
-                "restore_original_sources",
-                ExistingWorkPolicy.KEEP,
-                request
-            )
-            WorkManager.getInstance(this)
-                .getWorkInfoByIdLiveData(request.id)
-                .observe(this) { info ->
-                    if (info?.state == WorkInfo.State.SUCCEEDED && ::root.isInitialized) {
-                        showMainScreen()
-                    }
-                }
+        val today = CityClock.date(this)
+        val selectedCity = CityClock.city(this)
+        val month = YearMonth.from(today)
+        val days = Store.loadSchedule(this, selectedCity, month)
+        if (!Store.sourcesRestored(this) || days.none { it.day == today.dayOfMonth } ||
+            Store.scheduleSource(this, selectedCity, month) == ScheduleRules.FALLBACK ||
+            Store.loadSchedule(this, selectedCity, month.plusMonths(1)).isEmpty()) {
+            refreshSchedule()
         }
 
         if (Store.isAodEnabled(this) &&
@@ -85,6 +80,22 @@ class MainActivity : AppCompatActivity() {
         ) {
             PrayerAod.enable(this)
             PrayerAod.openPromotionSettingsIfNeeded(this)
+        }
+    }
+
+    private fun refreshSchedule() {
+        if (scheduleSyncInProgress) return
+        scheduleSyncInProgress = true
+        showMainScreen()
+
+        val request = OneTimeWorkRequestBuilder<SyncWorker>().build()
+        val manager = WorkManager.getInstance(this)
+        manager.enqueueUniqueWork("refresh_prayer_schedule", ExistingWorkPolicy.REPLACE, request)
+        manager.getWorkInfoByIdLiveData(request.id).observe(this) { info ->
+            if (info?.state?.isFinished == true) {
+                scheduleSyncInProgress = false
+                if (showingMainScreen) showMainScreen()
+            }
         }
     }
 
@@ -158,10 +169,7 @@ class MainActivity : AppCompatActivity() {
         val ym = YearMonth.from(today)
 
         val todayData =
-            Store.load(
-                this,
-                "$city-$ym"
-            ).firstOrNull {
+            Store.loadSchedule(this, CityClock.city(this), ym).firstOrNull {
                 it.day == today.dayOfMonth
             }
 
@@ -268,7 +276,11 @@ class MainActivity : AppCompatActivity() {
 
             empty.addView(
                 text(
-                    "Подключитесь к интернету и обновите расписание.",
+                    when {
+                        scheduleSyncInProgress -> "Загружаем расписание…"
+                        Store.syncStatus(this).startsWith("Не удалось обновить:") -> Store.syncStatus(this)
+                        else -> "Подключитесь к интернету и обновите расписание."
+                    },
                     14f,
                     false,
                     muted
@@ -280,39 +292,10 @@ class MainActivity : AppCompatActivity() {
             val update =
                 Button(this).apply {
 
-                    text = "Обновить"
+                    text = if (scheduleSyncInProgress) "Загрузка…" else "Обновить"
                     isAllCaps = false
-
-                    setOnClickListener {
-
-                        text = "Загрузка…"
-                        isEnabled = false
-
-                        val request =
-                            OneTimeWorkRequestBuilder<SyncWorker>()
-                                .build()
-
-                        WorkManager
-                            .getInstance(this@MainActivity)
-                            .enqueue(request)
-
-                        WorkManager
-                            .getInstance(this@MainActivity)
-                            .getWorkInfoByIdLiveData(
-                                request.id
-                            )
-                            .observe(
-                                this@MainActivity
-                            ) { info ->
-
-                                if (
-                                    info != null &&
-                                    info.state.isFinished
-                                ) {
-                                    showMainScreen()
-                                }
-                            }
-                    }
+                    isEnabled = !scheduleSyncInProgress
+                    setOnClickListener { refreshSchedule() }
                 }
 
             empty.addView(update)
@@ -416,6 +399,7 @@ class MainActivity : AppCompatActivity() {
 
         val nextDateTime =
             state?.nextDateTime
+        val nextScheduleMonth = state?.nextPrayer?.scheduleDate?.let(YearMonth::from)
 
         // ---------- NEXT PRAYER ----------
 
@@ -563,12 +547,10 @@ class MainActivity : AppCompatActivity() {
             schedule.addView(
                 prayerRow(
                     prayer,
-                    prayer.name == nextName,
-                    currentPrayer?.name == prayer.name ||
-                        (
-                            currentPrayer?.name == "Аср" &&
-                            prayer.name == "Аср (Шафи‘и)"
-                        )
+                    state?.nextPrayer?.scheduleDate == today && prayer.name == nextName,
+                    currentPrayer?.scheduleDate == today &&
+                        (currentPrayer.name == prayer.name ||
+                            (currentPrayer.name == "Аср" && prayer.name == "Аср (Шафи‘и)"))
                 ),
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -772,15 +754,15 @@ class MainActivity : AppCompatActivity() {
         root.addView(space(10))
 
         val source =
-            Store.source(this).ifBlank {
-                Sources.sourceName(
-                    CityClock.city(this)
-                )
-            }
+            Store.scheduleSource(this, CityClock.city(this), ym)
 
         val status =
             text(
-                "Источник: $source · расписание сохранено офлайн",
+                "Источник: $source · расписание сохранено офлайн" +
+                    if (nextScheduleMonth != null && nextScheduleMonth != ym &&
+                        Store.scheduleSource(this, CityClock.city(this), nextScheduleMonth) == ScheduleRules.FALLBACK) {
+                        " · следующий намаз рассчитан"
+                    } else "",
                 11f,
                 false,
                 muted
@@ -1015,7 +997,7 @@ class MainActivity : AppCompatActivity() {
         val city = CityClock.city(this)
         val today = CityClock.date(this)
         val month = YearMonth.from(today)
-        val days = Store.load(this, "${city.name}-$month")
+        val days = Store.loadSchedule(this, city, month)
         val locale = Locale("ru", "RU")
 
         root = LinearLayout(this).apply {
@@ -1033,6 +1015,7 @@ class MainActivity : AppCompatActivity() {
                 muted
             )
         )
+        root.addView(text("Источник: ${Store.scheduleSource(this, city, month)}", 12f, false, muted))
         root.addView(space(12))
 
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1359,7 +1342,9 @@ class MainActivity : AppCompatActivity() {
                                         it.country.equals(
                                             found.country,
                                             ignoreCase = true
-                                        )
+                                        ) &&
+                                        kotlin.math.abs(it.lat - found.lat) < 0.5 &&
+                                        kotlin.math.abs(it.lon - found.lon) < 0.5
                                     }
 
                                 if (builtIn != null) {

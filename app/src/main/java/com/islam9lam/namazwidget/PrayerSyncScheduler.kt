@@ -11,19 +11,12 @@ object PrayerSyncScheduler {
 
     fun schedule(context: Context) {
 
-        val constraints =
-            Constraints.Builder()
-                .setRequiredNetworkType(
-                    NetworkType.CONNECTED
-                )
-                .build()
-
         val request =
             PeriodicWorkRequestBuilder<SyncWorker>(
                 24,
                 TimeUnit.HOURS
             )
-                .setConstraints(constraints)
+                .setInputData(workDataOf("periodic" to true))
                 .setBackoffCriteria(
                     BackoffPolicy.EXPONENTIAL,
                     30,
@@ -35,7 +28,7 @@ object PrayerSyncScheduler {
             .getInstance(context)
             .enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request
             )
     }

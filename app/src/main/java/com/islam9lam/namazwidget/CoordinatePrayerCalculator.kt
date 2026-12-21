@@ -7,9 +7,11 @@ import com.batoulapps.adhan.Madhab
 import com.batoulapps.adhan.PrayerTimes
 import com.batoulapps.adhan.data.DateComponents
 import java.time.Instant
+import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Date
 
 object CoordinatePrayerCalculator {
@@ -33,12 +35,11 @@ object CoordinatePrayerCalculator {
 
         return (1..ym.lengthOfMonth()).map { day ->
 
-            val date =
-                DateComponents(
-                    ym.year,
-                    ym.monthValue,
-                    day
-                )
+            val requestedDate = ym.atDay(day)
+
+            fun localTime(value: Date?) = Instant.ofEpochMilli(checkNotNull(value) {
+                "Метод MWL не может определить время в ${city.name} на $requestedDate (полярный день или ночь)"
+            }.time).atZone(zone)
 
             // Общий расчёт + Аср по Шафи'и.
             val shafiParameters =
@@ -52,12 +53,28 @@ object CoordinatePrayerCalculator {
             shafiParameters.highLatitudeRule =
                 HighLatitudeRule.TWILIGHT_ANGLE
 
-            val shafi =
+            val initialShafi =
                 PrayerTimes(
                     coordinates,
-                    date,
+                    dateComponents(requestedDate),
                     shafiParameters
                 )
+
+            // У линии перемены дат гражданский день может отличаться от
+            // дня, используемого библиотекой для вычисления положения солнца.
+            // Сопоставляем их по местной дате Зухра, поскольку Иша
+            // может начинаться уже после полуночи.
+            val initialLocalDate = localTime(initialShafi.dhuhr).toLocalDate()
+            val dateShift = ChronoUnit.DAYS.between(requestedDate, initialLocalDate)
+            val calculationDate = requestedDate.minusDays(dateShift)
+            val shafi = if (dateShift == 0L) initialShafi else PrayerTimes(
+                coordinates,
+                dateComponents(calculationDate),
+                shafiParameters
+            )
+            check(localTime(shafi.dhuhr).toLocalDate() == requestedDate) {
+                "Не удалось согласовать расчёт с местной датой $requestedDate в ${city.name}"
+            }
 
             // Второй расчёт нужен только для времени Асра
             // по ханафитскому мазхабу.
@@ -75,15 +92,11 @@ object CoordinatePrayerCalculator {
             val hanafi =
                 PrayerTimes(
                     coordinates,
-                    date,
+                    dateComponents(calculationDate),
                     hanafiParameters
                 )
 
-            fun format(value: Date): String =
-                Instant
-                    .ofEpochMilli(value.time)
-                    .atZone(zone)
-                    .format(timeFormatter)
+            fun format(value: Date?): String = localTime(value).format(timeFormatter)
 
             PrayerDay(
                 day = day,
@@ -103,4 +116,7 @@ object CoordinatePrayerCalculator {
             )
         }
     }
+
+    private fun dateComponents(date: LocalDate) =
+        DateComponents(date.year, date.monthValue, date.dayOfMonth)
 }
